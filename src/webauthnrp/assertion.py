@@ -91,6 +91,12 @@ def _rejected(stage, reason):
 
 
 def _origin(text):
+    """Normalize an origin to scheme://host[:port].
+
+    The default port is folded away and every other port is preserved, so
+    comparison is a full equality on the normalized value rather than a
+    prefix match.
+    """
     value = _text(text, 96)
     match = ORIGIN.match(value)
     if match is None:
@@ -99,7 +105,10 @@ def _origin(text):
     if scheme != "https":
         return ""
     if port is not None:
-        port = None
+        number = int(port)
+        if not 1 <= number <= 65535:
+            return ""
+        port = None if number == 443 else str(number)
     return "https://" + host + (":" + port if port else "")
 
 
@@ -134,7 +143,7 @@ def compile_rp(document):
         if item not in ALGS or item in algs:
             _fail()
         algs.append(item)
-    ttl = _int(raw["challenge_ttl"], TTL_LOW, TTL_HIGH + 1)
+    ttl = _int(raw["challenge_ttl"], TTL_LOW, TTL_HIGH)
     if raw["user_verification"] not in UV:
         _fail()
     limit = _int(raw["max_credentials"], 1, MAX_CREDS)
@@ -168,9 +177,14 @@ def check_client_data(parsed, client_data, expected, used, now):
         return _skip("client", "challenge")
     if data["type"] not in TYPES:
         return _skip("client", "type")
+    # The ceremony type must equal the server's recorded ceremony character
+    # for character; a registered create ceremony cannot be satisfied by a
+    # get assertion.
+    if data["type"] != want["type"]:
+        return _skip("client", "type")
     if data["cross_origin"]:
         return _skip("client", "origin")
-    if not data["origin"].startswith(parsed["origin_key"]):
+    if _origin(data["origin"]) != parsed["origin_key"]:
         return _skip("client", "origin")
     stamp = _int(now, 0, 2 ** 31)
     issued = _int(want["issued_at"], 0, 2 ** 31)
@@ -208,18 +222,18 @@ def check_authenticator(client_state, auth_data, stored):
     digest = _text(data["rp_id_hash"], 64, 64)
     if HEX64.match(digest) is None:
         _fail()
-    if digest[:16] != client_state["rp_hash"][:16]:
+    if digest != client_state["rp_hash"]:
         return _skip("authenticator", "rp_id")
-    if not flags["uv"]:
+    if not flags["up"]:
         return _skip("authenticator", "user_presence")
     if client_state["user_verification"] == "required" and not flags["uv"]:
         return _skip("authenticator", "user_verification")
-    if flags["bs"] and flags["be"]:
+    if not flags["be"] and flags["bs"]:
         _fail()
     counter = _int(data["counter"], 0, 2 ** 31)
     if stored is not None:
         previous = _int(stored, 0, 2 ** 31)
-        if counter < previous:
+        if counter <= previous:
             return _skip("authenticator", "counter")
     state = dict(client_state)
     state.update(
@@ -243,7 +257,7 @@ def check_credential(authenticated, credential):
     if CRED_ID.match(identifier) is None:
         _fail()
     algorithm = _text(entry["alg"], 8)
-    if algorithm not in ALGS:
+    if algorithm not in ALGS or algorithm not in authenticated["algs"]:
         return _skip("credential", "alg")
     public_key = _text(entry["public_key"], 256, 64)
     if PUBKEY.match(public_key) is None:
@@ -277,7 +291,7 @@ def verify_assertion(credentialed, proof):
         credentialed["credential_id"],
         credentialed["counter"],
     )
-    expect = hmac.new(credentialed["key"], credentialed["challenge"].encode("ascii"), hashlib.sha256).hexdigest()
+    expect = hmac.new(credentialed["key"], material.encode("ascii"), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expect, signature):
         return _skip("signature", "signature")
     state = dict(credentialed)
